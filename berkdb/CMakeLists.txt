@@ -124,6 +124,7 @@ set(BERK_C
   mutex/mutex.c
 
   os/os_abs.c
+  os/os_aio.c
   os/os_alloc.c
   os/os_clock.c
   os/os_config.c

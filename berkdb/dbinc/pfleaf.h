@@ -1,0 +1,56 @@
+/*
+   Copyright 2026, Bloomberg Finance L.P.
+
+   Licensed under the Apache License, Version 2.0 (the "License");
+   you may not use this file except in compliance with the License.
+   You may obtain a copy of the License at
+
+       http://www.apache.org/licenses/LICENSE-2.0
+
+   Unless required by applicable law or agreed to in writing, software
+   distributed under the License is distributed on an "AS IS" BASIS,
+   WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+   See the License for the specific language governing permissions and
+   limitations under the License.
+ */
+
+#ifndef _DB_PFLEAF_H_
+#define _DB_PFLEAF_H_
+
+/*
+ * Batched leaf prefetch (tunable osqlpf_async_io).  A prefetch worker finds
+ * the leaves of several keys through the interior pages it has in the cache,
+ * then reads the leaves that are not cached with one batch of asynchronous
+ * reads into buffer pool buffers.  Prefetch only: no normal read goes
+ * through here.
+ */
+
+/* the asynchronous read backends */
+#define DB_PFLEAF_AIO_OFF 0   /* no batch: the caller looks up each key */
+#define DB_PFLEAF_AIO_URING 1 /* io_uring (Linux, RHEL 9 or newer) */
+#define DB_PFLEAF_AIO_LINUX 2 /* Linux native AIO */
+
+#define DB_PFLEAF_MAX 32 /* keys (and reads) in one batch */
+
+/* one read of a batch */
+struct __os_aio_io {
+	int fd;
+	int direct;  /* the file is opened with O_DIRECT */
+	void *buf;
+	size_t len;
+	off_t off;
+	long res;    /* out: bytes read, or -errno */
+};
+
+/* os/os_aio.c */
+int __os_aio_backend __P((void));
+int __os_aio_set __P((int));
+const char *__os_aio_name __P((int));
+int __os_aio_read __P((struct __os_aio_io *, int,
+    void (*)(void *, int), void *));
+void __os_aio_thread_end __P((void));
+
+/* os/os_rw.c */
+void __os_io_read_account __P((size_t, u_int64_t, int));
+
+#endif /* !_DB_PFLEAF_H_ */
