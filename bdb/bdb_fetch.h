@@ -205,6 +205,33 @@ int bdb_fetch_genid_dirty(bdb_state_type *bdb_state, void *ix, int ixnum,
 /* free the calling thread's prefault locker (osql prefault worker exit) */
 void bdb_prefault_locker_free(void);
 
+/* Batched leaf prefetch (tunable osqlpf_async_io): a prefault worker looks up
+ * several keys of a table at once, and the leaves it does not find in the
+ * cache are read with one batch of asynchronous reads */
+#define BDB_PFLEAF_MAX 32
+enum {
+    BDB_PFLEAF_CACHED,   /* the leaf is cached, or being read */
+    BDB_PFLEAF_READ,     /* the leaf was read into the cache */
+    BDB_PFLEAF_FAILED,   /* the read failed: dropped */
+    BDB_PFLEAF_SYNC,     /* not done: look the key up as before */
+    BDB_PFLEAF_INTERIOR, /* not done: a page above the leaf is not cached */
+    BDB_PFLEAF_LOCKED    /* gave up on a lock in use: dropped */
+};
+struct bdb_pfleaf {
+    int ixnum; /* -1: the data row of the genid in key */
+    const void *key;
+    int keylen;
+    int status; /* out: BDB_PFLEAF_* */
+};
+void bdb_prefetch_leaves(bdb_state_type *bdb_state, struct bdb_pfleaf *k, int n);
+/* the batches are on: a backend is in use */
+int bdb_prefetch_leaves_on(void);
+/* use backend (0 off, 1 io_uring, 2 aio) if it works here: the one in use */
+int bdb_prefetch_leaves_set(int backend);
+void bdb_prefetch_leaves_stats(void);
+/* free the calling thread's batch resources (prefault worker exit) */
+void bdb_prefetch_leaves_thread_end(void);
+
 int bdb_fetch_genid_prefault(bdb_state_type *bdb_state, void *ix, int ixnum,
                              int ixlen, void *dta, int dtalen, int *reqdtalen,
                              void *ixfound, int *rrn, unsigned long long *genid,

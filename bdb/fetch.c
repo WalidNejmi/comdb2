@@ -59,6 +59,7 @@
 #include "genid.h"
 #include "bdb_fetch.h"
 #include "logmsg.h"
+#include <dbinc/pfleaf.h>
 
 extern int gbl_rowlocks;
 extern int gbl_test_blob_race;
@@ -2218,6 +2219,136 @@ static int bdb_fetch_prefault_int(
     }
 
     return llrc;
+}
+
+/* the thread's prefault locker in dbenv, allocated on first use as
+ * bdb_fetch_prefault_int does (see there): 0 if it cannot be */
+static u_int32_t prefault_locker(DB_ENV *dbenv)
+{
+    if (prefault_locker_env != dbenv)
+        prefault_lockerid = 0;
+    if (!prefault_lockerid) {
+        if (dbenv->lock_id_flags(dbenv, &prefault_lockerid, DB_LOCK_ID_LOWPRI | DB_LOCK_ID_NOWAIT) != 0) {
+            prefault_lockerid = 0;
+            return 0;
+        }
+        prefault_locker_env = dbenv;
+    }
+    return prefault_lockerid;
+}
+
+/* the statuses of bdb_fetch.h are those of berkdb's batch */
+typedef char bdb_pfleaf_cached[BDB_PFLEAF_CACHED == DB_PFLEAF_CACHED ? 1 : -1];
+typedef char bdb_pfleaf_read[BDB_PFLEAF_READ == DB_PFLEAF_READ ? 1 : -1];
+typedef char bdb_pfleaf_failed[BDB_PFLEAF_FAILED == DB_PFLEAF_FAILED ? 1 : -1];
+typedef char bdb_pfleaf_sync[BDB_PFLEAF_SYNC == DB_PFLEAF_SYNC ? 1 : -1];
+typedef char bdb_pfleaf_interior[BDB_PFLEAF_INTERIOR == DB_PFLEAF_INTERIOR ? 1 : -1];
+typedef char bdb_pfleaf_locked[BDB_PFLEAF_LOCKED == DB_PFLEAF_LOCKED ? 1 : -1];
+typedef char bdb_pfleaf_max[BDB_PFLEAF_MAX <= DB_PFLEAF_MAX ? 1 : -1];
+
+int bdb_prefetch_leaves_on(void)
+{
+    return __os_aio_backend() != DB_PFLEAF_AIO_OFF;
+}
+
+int bdb_prefetch_leaves_set(int backend)
+{
+    return __os_aio_set(backend);
+}
+
+void bdb_prefetch_leaves_thread_end(void)
+{
+    __os_aio_thread_end();
+}
+
+void bdb_prefetch_leaves_stats(void)
+{
+    struct db_pfleaf_stats st;
+
+    __db_pfleaf_stats(&st);
+    logmsg(LOGMSG_USER,
+           "osqlpf async io %s: batches %llu, reads submitted %llu, completed %llu, failed %llu; keys: leaf "
+           "cached %llu, looked up synchronously %llu (interior page not cached %llu), gave up on a lock %llu\n",
+           __os_aio_name(__os_aio_backend()), (unsigned long long)st.batches, (unsigned long long)st.submitted,
+           (unsigned long long)st.read, (unsigned long long)st.failed, (unsigned long long)st.cached,
+           (unsigned long long)st.sync, (unsigned long long)st.interior, (unsigned long long)st.locked);
+}
+
+/* Look up the leaves of the n keys of k (at most BDB_PFLEAF_MAX) of
+ * bdb_state's table under one table lock of the thread's prefault locker,
+ * and read those that are not cached in one batch (__db_pfleaf_batch).
+ * Sets each k[i].status; the keys left BDB_PFLEAF_SYNC or
+ * BDB_PFLEAF_INTERIOR were not looked up. */
+void bdb_prefetch_leaves(bdb_state_type *bdb_state, struct bdb_pfleaf *k, int n)
+{
+    DB_ENV *dbenv = bdb_state->dbenv;
+    struct db_pfleaf v[BDB_PFLEAF_MAX];
+    unsigned long long genid[BDB_PFLEAF_MAX];
+    int map[BDB_PFLEAF_MAX], i, nv = 0, gaveup = 0;
+    DB_LOCKREQ request;
+    u_int32_t lid;
+    DB *dbp;
+
+    for (i = 0; i < n; i++)
+        k[i].status = BDB_PFLEAF_SYNC;
+    if (n <= 0 || n > BDB_PFLEAF_MAX || !bdb_prefetch_leaves_on())
+        return;
+
+    BDB_READLOCK("bdb_prefetch_leaves");
+    for (i = 0; i < n; i++) {
+        if (k[i].ixnum == -1) { /* the data row: the key is its genid */
+            int dtafile;
+            if (k[i].keylen != sizeof(unsigned long long))
+                continue;
+            memcpy(&genid[i], k[i].key, sizeof(genid[i]));
+            dtafile = get_dtafile_from_genid(genid[i]);
+            if (dtafile < 0 || dtafile >= bdb_state->attr->dtastripe)
+                continue;
+            /* as bdb_cget: the data file has the genid without its update id */
+            if (ip_updates_enabled(bdb_state))
+                genid[i] = get_search_genid(bdb_state, genid[i]);
+            dbp = bdb_state->dbp_data[0][dtafile];
+            v[nv].key = &genid[i];
+        } else {
+            if (k[i].ixnum < 0 || k[i].ixnum >= bdb_state->numix || k[i].keylen <= 0 ||
+                k[i].keylen > bdb_state->ixlen[k[i].ixnum])
+                continue;
+            dbp = bdb_state->dbp_ix[k[i].ixnum];
+            v[nv].key = k[i].key;
+        }
+        if (dbp == NULL)
+            continue;
+        v[nv].dbp = dbp;
+        v[nv].keylen = k[i].keylen;
+        map[nv++] = i;
+    }
+    if (nv == 0 || (lid = prefault_locker(dbenv)) == 0)
+        goto out;
+
+    if (bdb_lock_table_read_fromlid(bdb_state, lid) != 0) {
+        gaveup = 1;
+        for (i = 0; i < nv; i++)
+            k[map[i]].status = BDB_PFLEAF_LOCKED;
+    } else {
+        __db_pfleaf_batch(dbenv, lid, v, nv);
+        for (i = 0; i < nv; i++) {
+            k[map[i]].status = v[i].status;
+            if (v[i].status == DB_PFLEAF_LOCKED)
+                gaveup = 1;
+        }
+    }
+
+    memset(&request, 0, sizeof(request));
+    request.op = DB_LOCK_PUT_ALL;
+    dbenv->lock_vec(dbenv, lid, 0, &request, 1, NULL);
+    /* as bdb_fetch_prefault_int: a refused lock may come from a mark left
+       on the locker, start the next lookup with a fresh one */
+    if (gaveup) {
+        ATOMIC_ADD64(gbl_prefault_lock_giveups, 1);
+        bdb_prefault_locker_free();
+    }
+out:
+    BDB_RELLOCK();
 }
 
 /* wrapper that handles making a temp transaction when needed */
