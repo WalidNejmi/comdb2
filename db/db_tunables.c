@@ -530,6 +530,8 @@ extern int gbl_scwaittime;
 extern int gbl_reorder_idx_writes;
 extern int gbl_rep_write_hints;
 extern int gbl_osqlpf_bp_keys;
+extern int gbl_osqlpf_async_io;
+extern int bdb_prefetch_leaves_set(int backend);
 extern int gbl_osqlpf_bp_keys_auto;
 extern int gbl_osqlpf_bp_keys_auto_window;
 extern double gbl_osqlpf_bp_keys_auto_off_pct;
@@ -856,6 +858,39 @@ struct checkctags_st {
     const char *name;
     int code;
 } checkctags_vals[] = {{"OFF", 0}, {"FULL", 1}, {"SOFT", 2}};
+
+/* osqlpf_async_io: the variable holds the backend in use, which is off where
+ * the one asked for does not work (bdb_prefetch_leaves_set logs why) */
+static struct osqlpf_async_io_st {
+    const char *name;
+    int code;
+} osqlpf_async_io_vals[] = {{"off", 0}, {"io_uring", 1}, {"aio", 2}};
+
+static int osqlpf_async_io_update(void *context, void *value)
+{
+    comdb2_tunable *tunable = (comdb2_tunable *)context;
+    int st = 0, ltok, len = strlen(value);
+    char *tok = segtok(value, len, &st, &ltok);
+
+    for (int i = 0; i < sizeof(osqlpf_async_io_vals) / sizeof(osqlpf_async_io_vals[0]); i++) {
+        if (tokcmp(tok, ltok, osqlpf_async_io_vals[i].name) == 0) {
+            *(int *)tunable->var = bdb_prefetch_leaves_set(osqlpf_async_io_vals[i].code);
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static void *osqlpf_async_io_value(void *context)
+{
+    comdb2_tunable *tunable = (comdb2_tunable *)context;
+
+    for (int i = 0; i < sizeof(osqlpf_async_io_vals) / sizeof(osqlpf_async_io_vals[0]); i++) {
+        if (osqlpf_async_io_vals[i].code == *(int *)tunable->var)
+            return (void *)osqlpf_async_io_vals[i].name;
+    }
+    return "unknown";
+}
 
 static int checkctags_update(void *context, void *value)
 {

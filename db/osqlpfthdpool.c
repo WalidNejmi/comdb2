@@ -145,6 +145,7 @@ void osqlpf_stats(void)
            "%llu, rows skipped: cache warm %llu\n",
            osqlpf_auto_armed() ? "armed" : "not armed", osqlpf_auto_armed() && ATOMIC_LOAD32(auto_warm) ? "off" : "on",
            ATOMIC_LOAD32(auto_last) / 100.0, ATOMIC_LOAD64(auto_flips), ATOMIC_LOAD64(pf_bpk_warm));
+    bdb_prefetch_leaves_stats();
 }
 
 static void osqlpf_set_table(osqlpf_rq_t *req, struct dbtable *db)
@@ -182,6 +183,8 @@ static int ix_has_expr(struct dbtable *db, int ix)
     return 0;
 }
 
+static void osqlpf_batch_free(void);
+
 /* A worker keeps a locker for its lookups (see bdb_fetch_prefault_int):
  * free it when the thread ends, unless the process is exiting (the lock
  * region may be gone) */
@@ -189,6 +192,7 @@ static void osqlpfault_thd_end(struct thdpool *pool, void *thddata)
 {
     if (!db_is_exiting())
         bdb_prefault_locker_free();
+    osqlpf_batch_free();
 }
 
 int osqlpfthdpool_init(void)
@@ -442,6 +446,144 @@ static int osqlpf_key_lookup(struct ireq *iq, int ix, void *key, int len)
     return rc;
 }
 
+/* Tunable osqlpf_async_io (default off): a worker forms the keys of its
+ * request (and for an op, adds its old row), looks them all up at once with
+ * bdb_prefetch_leaves, which reads the leaves not cached in one batch of
+ * asynchronous reads, then queues as before the keys the batch could not
+ * look up.  Off: each key is a request of its own, as before. */
+int gbl_osqlpf_async_io; /* the backend in use, set by the tunable */
+
+struct osqlpf_batch {
+    int n;
+    int dropped; /* a lookup failed or gave up on a lock */
+    unsigned long long genid;
+    struct bdb_pfleaf k[BDB_PFLEAF_MAX];
+    struct osqlpf_key key[BDB_PFLEAF_MAX];
+};
+static __thread struct osqlpf_batch *osqlpf_batch_buf;
+
+/* the worker's empty batch, or NULL if osqlpf_async_io is off */
+static struct osqlpf_batch *osqlpf_batch_get(void)
+{
+    struct osqlpf_batch *b;
+    if (!bdb_prefetch_leaves_on())
+        return NULL;
+    if ((b = osqlpf_batch_buf) == NULL && (b = osqlpf_batch_buf = malloc(sizeof(*b))) == NULL)
+        return NULL;
+    b->n = 0;
+    b->dropped = 0;
+    return b;
+}
+
+static void osqlpf_batch_free(void)
+{
+    bdb_prefetch_leaves_thread_end();
+    free(osqlpf_batch_buf);
+    osqlpf_batch_buf = NULL;
+}
+
+/* add the row of genid to an empty batch */
+static void osqlpf_batch_row(struct osqlpf_batch *b, unsigned long long genid)
+{
+    b->genid = genid;
+    b->k[0].ixnum = -1;
+    b->k[0].key = &b->genid;
+    b->k[0].keylen = sizeof(b->genid);
+    b->n = 1;
+}
+
+/* the request k becomes a key request, for the keys queued as before */
+static void osqlpf_key_request(osqlpf_rq_t *k)
+{
+    k->type = OSQLPFRQ_KEY;
+    k->genid = -1;
+    k->record = NULL;
+    k->oldrec = k->newrec = NULL;
+}
+
+/* Add to b the key of each index from first_ix on formed from the ondisk row
+ * rec, but a key equal to the one formed from the row other (if not NULL);
+ * with oldrec, newrec these calls add the keys osqlpf_queue_keys queues:
+ * (oldrec, NULL) then (newrec, oldrec). A key b has no room for is queued.
+ * Returns the number of key requests queued. */
+static int osqlpf_batch_keys(osqlpf_rq_t *k, struct osqlpf_batch *b, int first_ix, const void *rec, const void *other)
+{
+    char ko[MAXKEYLEN + 1];
+    struct dbtable *db = k->db;
+    struct osqlpf_key *e;
+    int ix, ksz, nq = 0;
+
+    if (rec == NULL)
+        return 0;
+    osqlpf_key_request(k);
+    for (ix = first_ix; ix < db->nix; ix++) {
+        if (ix_has_expr(db, ix))
+            continue;
+        ksz = getkeysize(db, ix);
+        if (ksz <= 0 || ksz > MAXKEYLEN)
+            continue;
+        if (stag_ondisk_to_ix(db, ix, (char *)rec, (char *)k->key) == -1)
+            continue;
+        if (other && stag_ondisk_to_ix(db, ix, (char *)other, ko) != -1 && memcmp(k->key, ko, ksz) == 0)
+            continue;
+        k->index = ix;
+        k->len = ksz;
+        if (b->n >= BDB_PFLEAF_MAX) {
+            nq += osqlpf_submit_key(k, NULL);
+            continue;
+        }
+        e = &b->key[b->n];
+        e->ix = ix;
+        e->len = ksz;
+        memcpy(e->key, k->key, ksz);
+        b->k[b->n].ixnum = ix;
+        b->k[b->n].key = e->key;
+        b->k[b->n].keylen = ksz;
+        b->n++;
+    }
+    return nq;
+}
+
+/* Look up the batch of the worker's request k at once, and empty it. A key
+ * the batch did not look up is queued as before (the caller reads the row
+ * itself). Returns the number of key requests queued. */
+static int osqlpf_batch_run(struct ireq *iq, osqlpf_rq_t *k, struct osqlpf_batch *b)
+{
+    struct bdb_pfleaf *e;
+    int i, nq = 0, armed = osqlpf_auto_armed();
+
+    if (b->n == 0)
+        return 0;
+    bdb_prefetch_leaves(iq->usedb->handle, b->k, b->n);
+    for (i = 0; i < b->n; i++) {
+        e = &b->k[i];
+        if (e->ixnum < 0)
+            continue;
+        switch (e->status) {
+        case BDB_PFLEAF_SYNC:
+        case BDB_PFLEAF_INTERIOR:
+            osqlpf_key_request(k);
+            k->index = e->ixnum;
+            k->len = e->keylen;
+            memcpy(k->key, e->key, e->keylen);
+            nq += osqlpf_submit_key(k, NULL);
+            break;
+        case BDB_PFLEAF_FAILED:
+        case BDB_PFLEAF_LOCKED:
+            ATOMIC_ADD64(pf_lookups, 1);
+            b->dropped = 1;
+            break;
+        default:
+            ATOMIC_ADD64(pf_lookups, 1);
+            if (armed)
+                osqlpf_auto_count(e->status == BDB_PFLEAF_READ);
+            break;
+        }
+    }
+    b->n = 0;
+    return nq;
+}
+
 static void osqlpfault_do_work(struct thdpool *pool, void *work, void *thddata)
 {
     int rc = 0;
@@ -499,15 +641,21 @@ static void osqlpfault_do_work(struct thdpool *pool, void *work, void *thddata)
     osqlpf_rq_t k = *req;
     osqlpf_set_table(&k, db);
 
+    struct osqlpf_batch *b = osqlpf_batch_get();
+
     if (req->type == OSQLPFRQ_BPROW) {
         struct osqlpf_key own;
         unsigned long long last;
         int nq;
 
-        /* queue all keys but one, so that their leaves are read in parallel,
-           then look that one up here */
         own.len = 0;
-        nq = osqlpf_queue_keys(&k, 1, req->oldrec, req->newrec, &own);
+        if (b) { /* look all its keys up here, at once */
+            nq = osqlpf_batch_keys(&k, b, 1, req->oldrec, NULL);
+            nq += osqlpf_batch_keys(&k, b, 1, req->newrec, req->oldrec);
+            nq += osqlpf_batch_run(&iq, &k, b);
+        } else /* queue all keys but one, so that their leaves are read in
+                  parallel, then look that one up here */
+            nq = osqlpf_queue_keys(&k, 1, req->oldrec, req->newrec, &own);
         /* count them as the block processor's last row's, if it still is (see osqlpf_bp_keys) */
         last = req->bprow << 32 | 1;
         if (nq > 0)
@@ -519,6 +667,14 @@ static void osqlpfault_do_work(struct thdpool *pool, void *work, void *thddata)
     }
 
     /* a row op: read the old row (update, delete), then queue its keys */
+    if (b) { /* first the leaves of the old row and of the new row's keys, at once */
+        if (req->record && req->len < getdatsize(db))
+            goto done;
+        if (req->genid != -1)
+            osqlpf_batch_row(b, req->genid);
+        osqlpf_batch_keys(&k, b, 0, req->record, NULL);
+        osqlpf_batch_run(&iq, &k, b);
+    }
     if (req->genid != -1) {
         int fndlen = 0;
         int od_len = getdatsize(db);
@@ -532,10 +688,14 @@ static void osqlpfault_do_work(struct thdpool *pool, void *work, void *thddata)
     /* the new row is read with the table's layout: it must be that long */
     if (req->record && req->len < getdatsize(db))
         goto done;
-    osqlpf_queue_keys(&k, 0, oldrow, req->record, NULL);
+    if (b) { /* then those of the old row's other keys */
+        osqlpf_batch_keys(&k, b, 0, oldrow, req->record);
+        osqlpf_batch_run(&iq, &k, b);
+    } else
+        osqlpf_queue_keys(&k, 0, oldrow, req->record, NULL);
     /* the master fills sequence columns of a new row: its keys may differ */
     struct schema *ondisk = get_schema(db, -1);
-    done_ok = !(req->record && ondisk && ondisk->has_nextseq);
+    done_ok = !(b && b->dropped) && !(req->record && ondisk && ondisk->has_nextseq);
 
 done:
     /* after the key requests were queued (they hold the count up) */
