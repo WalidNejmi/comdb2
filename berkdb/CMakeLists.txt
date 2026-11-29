@@ -105,6 +105,7 @@ set(BERK_C
   log/log_put.c
 
   mp/mp_alloc.c
+  mp/mp_aread.c
   mp/mp_bh.c
   mp/mp_fget.c
   mp/mp_fingerprint_rtstats.c

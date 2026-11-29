@@ -53,4 +53,13 @@ void __os_aio_thread_end __P((void));
 /* os/os_rw.c */
 void __os_io_read_account __P((size_t, u_int64_t, int));
 
+struct __bh;
+
+/* mp/mp_aread.c */
+int __memp_aread_alloc __P((DB_MPOOLFILE *, db_pgno_t, struct __bh **));
+void __memp_aread_free __P((DB_MPOOLFILE *, db_pgno_t, struct __bh *));
+int __memp_aread_start __P((DB_MPOOLFILE *, db_pgno_t, struct __bh *,
+    struct __bh **));
+int __memp_aread_end __P((DB *, struct __bh *, long));
+
 #endif /* !_DB_PFLEAF_H_ */
