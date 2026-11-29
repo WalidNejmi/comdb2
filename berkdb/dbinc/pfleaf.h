@@ -62,4 +62,36 @@ int __memp_aread_start __P((DB_MPOOLFILE *, db_pgno_t, struct __bh *,
     struct __bh **));
 int __memp_aread_end __P((DB *, struct __bh *, long));
 
+/* the outcome of the lookup of one key of a batch */
+#define DB_PFLEAF_CACHED 0   /* its leaf is cached, or being read */
+#define DB_PFLEAF_READ 1     /* its leaf was read into the cache */
+#define DB_PFLEAF_FAILED 2   /* the read failed: dropped */
+#define DB_PFLEAF_SYNC 3     /* not done: the caller looks it up */
+#define DB_PFLEAF_INTERIOR 4 /* not done: a page above the leaf is not cached */
+#define DB_PFLEAF_LOCKED 5   /* gave up on a page lock in use: dropped */
+
+struct db_pfleaf {
+	DB *dbp;
+	const void *key;
+	u_int32_t keylen;
+	int status; /* out: DB_PFLEAF_* */
+};
+
+/* totals since start */
+struct db_pfleaf_stats {
+	u_int64_t batches;   /* batches run */
+	u_int64_t submitted; /* reads submitted */
+	u_int64_t read;      /* reads that put a page in the cache */
+	u_int64_t failed;    /* reads that failed: page dropped */
+	u_int64_t cached;    /* keys whose leaf was cached already */
+	u_int64_t sync;      /* keys left to a normal prefetch lookup */
+	u_int64_t interior;  /* of which: a page above the leaf not cached */
+	u_int64_t locked;    /* keys dropped on a page lock in use */
+};
+
+/* btree/bt_pfleaf.c */
+int __bam_pfleaf __P((DBC *, const DBT *, db_pgno_t *));
+int __db_pfleaf_batch __P((DB_ENV *, u_int32_t, struct db_pfleaf *, int));
+void __db_pfleaf_stats __P((struct db_pfleaf_stats *));
+
 #endif /* !_DB_PFLEAF_H_ */

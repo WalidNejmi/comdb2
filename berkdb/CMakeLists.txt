@@ -8,6 +8,7 @@ set(BERK_C
   btree/bt_method.c
   btree/bt_open.c
   btree/bt_pf.c
+  btree/bt_pfleaf.c
   btree/bt_pgcompact.c
   btree/bt_prefix.c
   btree/bt_put.c
