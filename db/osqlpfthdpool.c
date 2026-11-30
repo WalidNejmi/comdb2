@@ -547,6 +547,17 @@ static int osqlpf_batch_keys(osqlpf_rq_t *k, struct osqlpf_batch *b, int first_i
 /* Look up the batch of the worker's request k at once, and empty it. A key
  * the batch did not look up is queued as before (the caller reads the row
  * itself). Returns the number of key requests queued. */
+/* a lookahead request whose transaction the block processor started applying:
+   the rest of its work would only be refused locks and pages the block
+   processor reads itself */
+static int osqlpf_applying(const osqlpf_rq_t *req)
+{
+    if (req->i < 0 || !ATOMIC_LOAD32(gbl_osqlpf_step[req->i].applying))
+        return 0;
+    ATOMIC_ADD64(pf_drop_applied, 1);
+    return 1;
+}
+
 static int osqlpf_batch_run(struct ireq *iq, osqlpf_rq_t *k, struct osqlpf_batch *b)
 {
     struct bdb_pfleaf *e;
@@ -674,6 +685,10 @@ static void osqlpfault_do_work(struct thdpool *pool, void *work, void *thddata)
             osqlpf_batch_row(b, req->genid);
         osqlpf_batch_keys(&k, b, 0, req->record, NULL);
         osqlpf_batch_run(&iq, &k, b);
+        /* one request does the whole op here: stop if the block processor
+           started meanwhile, as its queued key requests would be dropped */
+        if (osqlpf_applying(req))
+            goto done;
     }
     if (req->genid != -1) {
         int fndlen = 0;
@@ -689,6 +704,8 @@ static void osqlpfault_do_work(struct thdpool *pool, void *work, void *thddata)
     if (req->record && req->len < getdatsize(db))
         goto done;
     if (b) { /* then those of the old row's other keys */
+        if (osqlpf_applying(req))
+            goto done;
         osqlpf_batch_keys(&k, b, 0, oldrow, req->record);
         osqlpf_batch_run(&iq, &k, b);
     } else
