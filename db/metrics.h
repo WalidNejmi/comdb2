@@ -74,9 +74,6 @@ extern int64_t gbl_last_checkpoint_ms;
 extern int64_t gbl_total_checkpoint_ms;
 extern int gbl_checkpoint_count;
 
-extern uint32_t rcache_hits;
-extern uint32_t rcache_miss;
-
 extern time_t gbl_election_time_completed;
 extern uint64_t gbl_last_election_time_ms;
 extern uint64_t gbl_total_election_time_ms;

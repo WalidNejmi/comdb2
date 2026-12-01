@@ -1,5 +1,4 @@
 set(BERK_C
-  btree/bt_cache.c
   btree/bt_compare.c
   btree/bt_conv.c
   btree/bt_curadj.c

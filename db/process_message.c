@@ -1939,14 +1939,7 @@ clipper_usage:
         }
 #ifdef _LINUX_SOURCE
         else if (tokcmp(tok, ltok, "rcache") == 0) {
-            extern uint32_t rcache_hits, rcache_miss, rcache_savd,
-                rcache_invalid, rcache_collide;
-            logmsg(LOGMSG_ERROR, "rcache enabled:%s\n", YESNO(gbl_rcache));
-            logmsg(LOGMSG_ERROR, "cache hits: %u\n", rcache_hits);
-            logmsg(LOGMSG_ERROR, "cache miss: %u\n", rcache_miss);
-            logmsg(LOGMSG_ERROR, "cache save: %u\n", rcache_savd);
-            logmsg(LOGMSG_ERROR, "cache invd: %u\n", rcache_invalid);
-            logmsg(LOGMSG_ERROR, "cache coll: %u\n", rcache_collide);
+            logmsg(LOGMSG_USER, "rcache is obsolete; B-tree searches always use normal root descent\n");
         }
 #endif
         else if (tokcmp(tok, ltok, "autoanalyze") == 0) {
@@ -4814,12 +4807,8 @@ clipper_usage:
         }
         printlog(thedb->bdb_env, startfile, startoff, endfile, endoff);
 #ifdef _LINUX_SOURCE
-    } else if (tokcmp(tok, ltok, "rcache") == 0) {
-        gbl_rcache = 1;
-       logmsg(LOGMSG_USER, "enabled rcache\n");
-    } else if (tokcmp(tok, ltok, "norcache") == 0) {
-        gbl_rcache = 0;
-       logmsg(LOGMSG_USER, "disabled rcache\n");
+    } else if (tokcmp(tok, ltok, "rcache") == 0 || tokcmp(tok, ltok, "norcache") == 0) {
+        logmsg(LOGMSG_USER, "rcache is obsolete and has no effect\n");
 #endif
 #ifdef COMDB2_TEST
     } else if (tokcmp(tok, ltok, "semver") == 0) {

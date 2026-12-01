@@ -99,8 +99,6 @@ struct comdb2_metrics_store {
     int64_t last_checkpoint_ms;
     int64_t total_checkpoint_ms;
     int64_t checkpoint_count;
-    int64_t rcache_hits;
-    int64_t rcache_misses;
     int64_t last_election_ms;
     int64_t total_election_ms;
     int64_t election_count;
@@ -327,10 +325,6 @@ comdb2_metric gbl_metrics[] = {
      &stats.total_checkpoint_ms},
     {"checkpoint_count", "Total number of checkpoints taken", STATISTIC_INTEGER, STATISTIC_COLLECTION_TYPE_CUMULATIVE,
      &stats.checkpoint_count},
-    {"rcache_hits", "Count of root-page cache hits", STATISTIC_INTEGER, STATISTIC_COLLECTION_TYPE_CUMULATIVE,
-     &stats.rcache_hits},
-    {"rcache_misses", "Count of root-page cache misses", STATISTIC_INTEGER, STATISTIC_COLLECTION_TYPE_CUMULATIVE,
-     &stats.rcache_misses},
     {"last_election_ms", "Time taken to resolve last election", STATISTIC_INTEGER, STATISTIC_COLLECTION_TYPE_LATEST,
      &stats.last_election_ms, NULL},
     {"total_election_ms", "Total time taken to resolve elections", STATISTIC_INTEGER,
@@ -896,8 +890,6 @@ int refresh_metrics(void)
     stats.last_checkpoint_ms = gbl_last_checkpoint_ms;
     stats.total_checkpoint_ms = gbl_total_checkpoint_ms;
     stats.checkpoint_count = gbl_checkpoint_count;
-    stats.rcache_hits = rcache_hits;
-    stats.rcache_misses = rcache_miss;
     stats.last_election_ms = gbl_last_election_time_ms;
     stats.total_election_ms = gbl_total_election_time_ms;
     stats.election_count = gbl_election_count;
