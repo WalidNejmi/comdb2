@@ -1,0 +1,189 @@
+#!/usr/bin/env bash
+# rcache is obsolete: B-tree searches always use normal root descent and SQL
+# workers allocate no root cache. Check that legacy rcache settings and
+# commands are harmless no-ops, and that searches stay correct while trees
+# grow and split under concurrent writers with a small buffer pool.
+# Variants: rcache.test (no rcache config), rcache_legacy_on_generated
+# (rcache plus formerly invalid rcache_count/rcache_pgsz) and
+# rcache_legacy_off_generated (norcache).
+set -euo pipefail
+dbname=${1:?database name required}
+sql=${CDB2SQL_EXE:-cdb2sql}
+read -r -a sql_options <<< "${CDB2_OPTIONS:-}"
+readers=${RCACHE_READERS:-2}
+reader_iterations=${RCACHE_READER_ITERATIONS:-25}
+writer_batches=${RCACHE_WRITER_BATCHES:-16}
+initial_rows=4096
+batch_rows=256
+
+logfile=
+if [[ -z "${CLUSTER:-}" && -n "${TESTDIR:-}" ]]; then
+    logfile="${TESTDIR}/logs/${dbname}.db"
+fi
+
+query()
+{
+    "$sql" "${sql_options[@]}" --tabs -s "$dbname" default "$1"
+}
+
+send()
+{
+    query "exec procedure sys.cmd.send('$1')"
+}
+
+fail()
+{
+    echo "FAIL: $*" >&2
+    exit 1
+}
+
+expect()
+{
+    local actual
+    actual=$(query "$1")
+    if [[ "$actual" != "$2" ]]; then
+        printf 'query: %s\nexpected: %s\nactual: %s\n' "$1" "$2" "$actual" >&2
+        return 1
+    fi
+}
+
+log_count()
+{
+    if [[ -n "$logfile" && -f "$logfile" ]]; then
+        grep -c -- "$1" "$logfile" || true
+    else
+        echo 0
+    fi
+}
+
+thread_exits()
+{
+    send "sqlenginepool stat" | awk -F: '/Num thread exits/ {gsub(/ /, "", $2); print $2}'
+}
+
+# Legacy configuration is accepted and reported as obsolete.
+rcache_value=$(query "select value from comdb2_tunables where name = 'rcache'")
+case $rcache_value in
+    ON) expect_count=0 expect_pgsz=12288 expect_warnings=1 ;;
+    OFF) expect_count=257 expect_pgsz=4096 expect_warnings=0 ;;
+    *) fail "unexpected rcache tunable value '$rcache_value'" ;;
+esac
+expect "select value from comdb2_tunables where name = 'rcache_count'" "$expect_count"
+expect "select value from comdb2_tunables where name = 'rcache_pgsz'" "$expect_pgsz"
+for t in rcache norcache rcache_count rcache_pgsz; do
+    expect "select description like 'Obsolete;%' from comdb2_tunables where name = '$t'" 1
+done
+expect "select count(*) from comdb2_metrics where name like 'rcache%'" 0
+
+# Admin commands are no-ops: they report obsolescence and change nothing.
+for cmd in rcache norcache "stat rcache"; do
+    out=$(send "$cmd")
+    [[ $out == *"rcache is obsolete"* ]] || fail "send $cmd printed: $out"
+done
+expect "select value from comdb2_tunables where name = 'rcache'" "$rcache_value"
+
+# Make every idle SQL worker exit so statements keep starting new workers.
+send "sqlenginepool mint 0" >/dev/null
+send "sqlenginepool linger 0" >/dev/null
+exits_before=$(thread_exits)
+
+query "create table rcache_tree(id int primary key, v int, payload varchar(512))" >/dev/null
+query "create index rcache_v on rcache_tree(v)" >/dev/null
+
+# Root-leaf tree: point, missing-key and duplicate-key lookups.
+query "insert into rcache_tree values(1, 1, 'leaf')" >/dev/null
+expect "select id, payload from rcache_tree where id = 1" $'1\tleaf'
+expect "select count(*) from rcache_tree where id = 2" 0
+expect "select count(*) from rcache_tree where v = 1" 1
+
+# Grow to internal roots in both the data and the duplicate-key index trees.
+query "insert into rcache_tree select value, value % 97, printf('%.512c', 'x') from generate_series(2, $initial_rows)" >/dev/null
+
+# Rows 1..1024 are never modified, so readers can check exact results while
+# writers insert above $initial_rows, update 2049..$initial_rows and delete
+# even ids in 1026..2048.
+reader()
+{
+    local i
+    for ((i = 0; i < reader_iterations; ++i)); do
+        expect "select count(*), sum(id) from rcache_tree where id between 1 and 128" $'128\t8256'
+        expect "select id from rcache_tree where id = 17" 17
+        expect "select count(*) from rcache_tree where id = 999999" 0
+        expect "select group_concat(id) from (select id from rcache_tree where id between 1000 and 1003 order by id desc)" "1003,1002,1001,1000"
+        expect "select count(*), sum(id) from rcache_tree where v = 13 and id <= 1024" $'11\t5478'
+    done
+}
+
+inserter()
+{
+    local batch first last
+    for ((batch = 0; batch < writer_batches; ++batch)); do
+        first=$((initial_rows + 1 + batch * batch_rows))
+        last=$((first + batch_rows - 1))
+        query "insert into rcache_tree select value, value % 97, printf('%.512c', 'x') from generate_series($first, $last)" >/dev/null
+    done
+}
+
+updater()
+{
+    local first
+    for ((first = 2049; first <= initial_rows; first += batch_rows)); do
+        query "update rcache_tree set payload = 'u' where id between $first and $((first + batch_rows - 1))" >/dev/null
+    done
+}
+
+deleter()
+{
+    local first
+    for ((first = 1026; first <= 2048; first += 128)); do
+        query "delete from rcache_tree where id between $first and $((first + 127)) and id % 2 = 0" >/dev/null
+    done
+}
+
+pids=()
+for ((r = 0; r < readers; ++r)); do
+    reader &
+    pids+=($!)
+done
+inserter &
+pids+=($!)
+updater &
+pids+=($!)
+deleter &
+pids+=($!)
+rc=0
+for pid in "${pids[@]}"; do
+    wait "$pid" || rc=1
+done
+(( rc == 0 )) || fail "concurrent phase failed"
+
+# Exact final contents, computed independently of the database.
+max_id=$((initial_rows + writer_batches * batch_rows))
+count=0 sum=0 v13_count=0 v13_sum=0 updated=0
+for ((id = 1; id <= max_id; ++id)); do
+    if (( id >= 1026 && id <= 2048 && id % 2 == 0 )); then continue; fi
+    ((++count)); ((sum += id))
+    if (( id % 97 == 13 )); then ((++v13_count)); ((v13_sum += id)); fi
+    if (( id >= 2049 && id <= initial_rows )); then ((++updated)); fi
+done
+expect "select count(*), sum(id) from rcache_tree" "$count"$'\t'"$sum"
+expect "select count(*), sum(id) from rcache_tree where v = 13" "$v13_count"$'\t'"$v13_sum"
+# The same rows through a full scan instead of the duplicate-key index.
+expect "select count(*), sum(id) from rcache_tree where +v = 13" "$v13_count"$'\t'"$v13_sum"
+expect "select count(*) from rcache_tree where payload = 'u'" "$updated"
+expect "select count(*) from rcache_tree where id = 1026" 0
+expect "select group_concat(id) from (select id from rcache_tree where id between 1020 and 1030 order by id)" "1020,1021,1022,1023,1024,1025,1027,1029"
+expect "select group_concat(id) from (select id from rcache_tree where id between 1020 and 1030 order by id desc)" "1029,1027,1025,1024,1023,1022,1021,1020"
+expect "select id from rcache_tree order by id desc limit 1" "$max_id"
+query "drop table rcache_tree" >/dev/null
+
+exits=$(( $(thread_exits) - exits_before ))
+(( exits > 0 )) || fail "no SQL worker exited; worker start/stop not exercised"
+
+if [[ -n "$logfile" ]]; then
+    (( $(log_count 'rcache_init') == 0 )) || fail "rcache_init messages in $logfile"
+    warnings=$(log_count "'rcache' is obsolete and has no effect")
+    (( warnings == expect_warnings )) ||
+        fail "expected $expect_warnings obsolete-rcache warnings in $logfile, found $warnings"
+fi
+echo "PASS: rcache=$rcache_value rows=$count readers=$readers x $reader_iterations, $writer_batches insert batches, worker exits=$exits"

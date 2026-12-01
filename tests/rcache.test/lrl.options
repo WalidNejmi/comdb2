@@ -1,0 +1,2 @@
+# Small buffer pool so root/internal buffers are evicted and reused.
+cache 4 mb

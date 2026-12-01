@@ -1,0 +1,3 @@
+rcache
+setattr RCACHE_COUNT 0
+setattr RCACHE_PGSZ 12288
