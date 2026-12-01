@@ -1,0 +1,170 @@
+#!/usr/bin/env bash
+set -euo pipefail
+dbname=${1:?database name required}
+sql=${CDB2SQL_EXE:-cdb2sql}
+read -r -a sql_options <<< "${CDB2_OPTIONS:-}"
+readers=${RCACHE_READERS:-2}
+reader_iterations=${RCACHE_READER_ITERATIONS:-25}
+writer_batches=${RCACHE_WRITER_BATCHES:-16}
+
+logfile=
+if [[ -z "${CLUSTER:-}" && -n "${TESTDIR:-}" ]]; then
+    logfile="${TESTDIR}/logs/${dbname}.db"
+fi
+
+query()
+{
+    "$sql" "${sql_options[@]}" --tabs -s "$dbname" default "$1"
+}
+
+send()
+{
+    query "exec procedure sys.cmd.send('$1')" >/dev/null
+}
+
+expect()
+{
+    local actual
+    actual=$(query "$1")
+    if [[ "$actual" != "$2" ]]; then
+        printf 'query: %s\nexpected: %s\nactual: %s\n' "$1" "$2" "$actual" >&2
+        return 1
+    fi
+}
+
+init_errors()
+{
+    if [[ -n "$logfile" && -f "$logfile" ]]; then
+        grep -c 'rcache_init \(invalid dimensions\|allocation\)' "$logfile" || true
+    else
+        echo 0
+    fi
+}
+
+thread_exits()
+{
+    query "exec procedure sys.cmd.send('sqlenginepool stat')" |
+        awk -F: '/Num thread exits/ {gsub(/ /, "", $2); print $2}'
+}
+
+# Queries whose results must not depend on rcache.
+checks=(
+    "select id, v, payload from rcache_tree where id = 1"
+    "select id from rcache_tree where id in (1, 17, 2048, 4096) order by id"
+    "select count(*), sum(id) from rcache_tree where id between 100 and 3000"
+    "select id from rcache_tree order by id desc limit 5"
+    "select count(*), sum(id) from rcache_tree where v = 13"
+    "select count(*), sum(id), sum(length(payload)) from rcache_tree"
+)
+declare -A baseline
+
+run_checks()
+{
+    local mode=$1 phase=$2 i out
+    for i in "${!checks[@]}"; do
+        out=$(query "${checks[$i]}")
+        local key="$phase:$i"
+        if [[ $mode == off ]]; then
+            baseline[$key]=$out
+        elif [[ "${baseline[$key]}" != "$out" ]]; then
+            printf '%s %s mismatch for: %s\noff: %s\n%s: %s\n' \
+                "$mode" "$phase" "${checks[$i]}" "${baseline[$key]}" "$mode" "$out" >&2
+            return 1
+        fi
+    done
+}
+
+reader()
+{
+    local i
+    for ((i = 0; i < reader_iterations; ++i)); do
+        expect "select count(*), sum(id) from rcache_tree where id between 1 and 128" $'128\t8256'
+        expect "select id from rcache_tree where id = 17" 17
+        expect "select count(*) from rcache_tree where v = 13 and id <= 4096" 43
+    done
+}
+
+writer()
+{
+    local batch first last
+    for ((batch = 0; batch < writer_batches; ++batch)); do
+        first=$((4097 + batch * 256))
+        last=$((first + 255))
+        query "insert into rcache_tree select value, value % 97, printf('%.512c', 'x') from generate_series($first, $last)" >/dev/null
+    done
+}
+
+# Make every idle SQL worker exit so each statement runs on a freshly
+# started worker (rcache_init) and the previous one is torn down
+# (rcache_destroy).
+send "sqlenginepool mint 0"
+send "sqlenginepool linger 0"
+
+# mode toggle count pgsz expect_init_error
+modes=(
+    "off norcache 0 12288 0"
+    "on rcache 257 4096 0"
+    "on_zero_count rcache 0 4096 1"
+    "on_bad_pgsz rcache 257 12288 1"
+    "on_oversized rcache 2147483647 65536 1"
+)
+
+for spec in "${modes[@]}"; do
+    read -r mode toggle count pgsz expect_error <<< "$spec"
+    send "$toggle"
+    query "put tunable rcache_count $count" >/dev/null
+    query "put tunable rcache_pgsz $pgsz" >/dev/null
+    expect "select value from comdb2_tunables where name = 'rcache_count'" "$count"
+    expect "select value from comdb2_tunables where name = 'rcache_pgsz'" "$pgsz"
+
+    errors_before=$(init_errors)
+    exits_before=$(thread_exits)
+
+    query "create table rcache_tree(id int primary key, v int, payload varchar(512))" >/dev/null
+    query "create index rcache_v on rcache_tree(v)" >/dev/null
+    # Root-leaf tree.
+    query "insert into rcache_tree values(1, 1, 'leaf')" >/dev/null
+    expect "select id, payload from rcache_tree where id = 1" $'1\tleaf'
+    # Grow to an internal root.
+    query "insert into rcache_tree select value, value % 97, printf('%.512c', 'x') from generate_series(2, 4096)" >/dev/null
+    run_checks "$mode" grown
+
+    pids=()
+    for ((r = 0; r < readers; ++r)); do
+        reader &
+        pids+=($!)
+    done
+    writer &
+    pids+=($!)
+    rc=0
+    for pid in "${pids[@]}"; do
+        wait "$pid" || rc=1
+    done
+    if (( rc != 0 )); then exit "$rc"; fi
+    run_checks "$mode" concurrent
+
+    query "update rcache_tree set payload = 'updated' where id = 8192" >/dev/null
+    expect "select payload from rcache_tree where id = 8192" updated
+    query "delete from rcache_tree where id = 8192" >/dev/null
+    query "delete from rcache_tree where v = 13 and id > 4096" >/dev/null
+    expect "select count(*), sum(id) from rcache_tree where id between 4097 and 8192" $'4053\t24900435'
+    run_checks "$mode" final
+    query "drop table rcache_tree" >/dev/null
+
+    errors=$(( $(init_errors) - errors_before ))
+    exits=$(( $(thread_exits) - exits_before ))
+    if (( exits == 0 )); then
+        echo "$mode: no SQL worker exited; rcache lifecycle not exercised" >&2
+        exit 1
+    fi
+    if [[ -n "$logfile" ]]; then
+        if (( expect_error == 0 && errors != 0 )) || (( expect_error == 1 && errors == 0 )); then
+            echo "$mode: unexpected rcache_init error count $errors (log $logfile)" >&2
+            exit 1
+        fi
+    fi
+    echo "$mode: PASS (count=$count pgsz=$pgsz; $readers readers x $reader_iterations iterations, $writer_batches insert batches; worker exits=$exits; init errors=$errors)"
+done
+
+query "put tunable rcache_count 257" >/dev/null
+query "put tunable rcache_pgsz 4096" >/dev/null

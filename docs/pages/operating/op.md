@@ -585,7 +585,7 @@ Runs the rest of the command against all thread pools, see [thread pools](#threa
 
 ### rcache
 
-Enable btree root page cache.
+Enable btree root page cache storage for SQL workers started afterwards. Searches currently use ordinary root descent.
 
 ### norcache
 

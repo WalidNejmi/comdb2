@@ -91,6 +91,20 @@ add_exe(overflow_blobtest overflow_blobtest.c)
 add_exe(pmux_queries pmux_queries.cpp)
 add_exe(ptrantest ptrantest.c)
 add_exe(recom recom.c)
+add_exe(rcache_unit rcache_unit.c)
+target_include_directories(rcache_unit PRIVATE
+  ${PROJECT_SOURCE_DIR}/berkdb/build
+  ${PROJECT_SOURCE_DIR}/berkdb
+  ${PROJECT_BINARY_DIR}/berkdb
+  ${PROJECT_BINARY_DIR}/mem
+  ${PROJECT_SOURCE_DIR}/bdb
+  ${PROJECT_SOURCE_DIR}/dlmalloc
+  ${LIBEVENT_INCLUDE_DIR}
+  ${LZ4_INCLUDE_DIR}
+)
+target_compile_definitions(rcache_unit PRIVATE STDC_HEADERS)
+add_dependencies(rcache_unit db)
+target_link_libraries(rcache_unit crc32c pthread)
 add_exe(reco-ddlk-sql reco-ddlk-sql.c)
 add_exe(register register.c nemesis.c testutil.c)
 add_exe(selectv selectv.c)

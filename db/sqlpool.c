@@ -20,9 +20,7 @@
 #include <logmsg.h>
 #include <util.h>
 #include "comdb2_query_preparer.h"
-
-extern void rcache_init(size_t, size_t);
-extern void rcache_destroy(void);
+#include <btree/bt_cache.h>
 
 typedef struct pool_foreach_data {
     thdpool_foreach_fn callback; /* in: foreach_all_sql_pools */
@@ -53,8 +51,10 @@ void sqlengine_thd_start(struct thdpool *pool, struct sqlthdstate *thd,
     start_sql_thread();
 
     thd->sqlthd = pthread_getspecific(query_info_key);
-    rcache_init(bdb_attr_get(thedb->bdb_attr, BDB_ATTR_RCACHE_COUNT),
-                bdb_attr_get(thedb->bdb_attr, BDB_ATTR_RCACHE_PGSZ));
+    if (gbl_rcache) {
+        rcache_init(bdb_attr_get(thedb->bdb_attr, BDB_ATTR_RCACHE_COUNT),
+                    bdb_attr_get(thedb->bdb_attr, BDB_ATTR_RCACHE_PGSZ));
+    }
 }
 
 void sqlengine_thd_end(struct thdpool *pool, struct sqlthdstate *thd)

@@ -1,5 +1,7 @@
-#include <db.h>
+#include <db_config.h>
+#include <db_int.h>
 #include <btree/bt_cache.h>
+#include <comdb2_atomic.h>
 #include <crc32c.h>
 
 #include <stdio.h>
@@ -31,33 +33,48 @@ typedef struct {
 
 static __thread CacheHndl *hndl = NULL;
 
+/* Bound optional per-worker storage as well as checking size_t arithmetic. */
+#define RCACHE_MAX_BYTES (64U * 1024 * 1024)
+
 void
-rcache_init(size_t count, size_t pgsz)
+rcache_init(int count, int pgsz)
 {
+	rcache_destroy();
 #ifdef __x86_64
-	if (pgsz % (4 * 1024) != 0) {
-		logmsg(LOGMSG_ERROR, "cache size must be multiple of 4 KB");
+	if (count <= 0 || pgsz < 4096 || !IS_VALID_PAGESIZE(pgsz)) {
+		logmsg(LOGMSG_ERROR, "%s invalid dimensions: count=%d pgsz=%d\n",
+		    __func__, count, pgsz);
 		return;
 	}
-	size_t bytes = sizeof(CacheHndl)
-	    + sizeof(CacheSlot) * count + pgsz * count;
+	size_t nslots = (size_t)count;
+	size_t slot_bytes = sizeof(CacheSlot) + (size_t)pgsz;
+	if (nslots > (SIZE_MAX - sizeof(CacheHndl)) / slot_bytes) {
+		logmsg(LOGMSG_ERROR, "%s allocation size overflow\n", __func__);
+		return;
+	}
+	size_t bytes = sizeof(CacheHndl) + slot_bytes * nslots;
+	if (bytes > RCACHE_MAX_BYTES) {
+		logmsg(LOGMSG_ERROR, "%s allocation exceeds 64 MiB: %zu bytes\n",
+		    __func__, bytes);
+		return;
+	}
 
-	if ((hndl = malloc(bytes)) == NULL) {
+	CacheHndl *cache = malloc(bytes);
+	if (cache == NULL) {
 		logmsg(LOGMSG_ERROR, "%s malloc failed:%zu bytes\n", __func__, bytes);
 		return;
 	}
-	hndl->count = count;
-	hndl->pgsz = pgsz;
-	uint8_t *pages = (uint8_t *)&hndl->slots[count];
-	CacheSlot *slot = &hndl->slots[0];
-	CacheSlot *end = &hndl->slots[count];
+	cache->count = nslots;
+	cache->pgsz = (size_t)pgsz;
+	uint8_t *pages = (uint8_t *)&cache->slots[nslots];
 
-	do {
-		slot->bfpool_pg = NULL;
-
+	for (size_t i = 0; i < nslots; ++i) {
+		CacheSlot *slot = &cache->slots[i];
+		memset(slot, 0, sizeof(*slot));
 		slot->cached_pg = pages;
 		pages += pgsz;
-	} while (++slot != end);
+	}
+	hndl = cache;
 #endif
 }
 
@@ -96,12 +113,12 @@ rcache_find(DB *dbp, void **cached_pg, void **bfpool_pg,
 		*bfpool_pg = cache->bfpool_pg;
 		*gen = cache->gen;
 		*slot_ptr = slot;
-		++rcache_hits;
+		ATOMIC_ADD32(rcache_hits, 1);
 		if (cache->hitmiss < 256)
 			++cache->hitmiss;
 		return 0;
 	}
-	++rcache_miss;
+	ATOMIC_ADD32(rcache_miss, 1);
 	return -1;
 }
 
@@ -118,7 +135,7 @@ rcache_save(DB *dbp, void *page, uint16_t gen)
 	CacheSlot *cache = &hndl->slots[slot];
 
 	if (cache->bfpool_pg) {
-		++rcache_collide;
+		ATOMIC_ADD32(rcache_collide, 1);
 		--cache->hitmiss;
 		if (cache->hitmiss) {	// slot in active use
 			return -1;
@@ -129,14 +146,18 @@ rcache_save(DB *dbp, void *page, uint16_t gen)
 	cache->gen = gen;
 	memcpy(cache->cached_pg, page, dbp->pgsize);
 	memcpy(cache->fileid, dbp->fileid, DB_FILE_ID_LEN);
-	++rcache_savd;
+	ATOMIC_ADD32(rcache_savd, 1);
 	return 0;
 }
 
 void
 rcache_invalidate(uint32_t slot)
 {
+	if (hndl == NULL || slot >= hndl->count) {
+		logmsg(LOGMSG_ERROR, "%s invalid slot: %u\n", __func__, slot);
+		return;
+	}
 	hndl->slots[slot].bfpool_pg = NULL;
 
-	++rcache_invalid;
+	ATOMIC_ADD32(rcache_invalid, 1);
 }

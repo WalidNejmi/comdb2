@@ -1960,11 +1960,11 @@ clipper_usage:
             extern uint32_t rcache_hits, rcache_miss, rcache_savd,
                 rcache_invalid, rcache_collide;
             logmsg(LOGMSG_ERROR, "rcache enabled:%s\n", YESNO(gbl_rcache));
-            logmsg(LOGMSG_ERROR, "cache hits: %u\n", rcache_hits);
-            logmsg(LOGMSG_ERROR, "cache miss: %u\n", rcache_miss);
-            logmsg(LOGMSG_ERROR, "cache save: %u\n", rcache_savd);
-            logmsg(LOGMSG_ERROR, "cache invd: %u\n", rcache_invalid);
-            logmsg(LOGMSG_ERROR, "cache coll: %u\n", rcache_collide);
+            logmsg(LOGMSG_ERROR, "cache hits: %u\n", ATOMIC_LOAD32(rcache_hits));
+            logmsg(LOGMSG_ERROR, "cache miss: %u\n", ATOMIC_LOAD32(rcache_miss));
+            logmsg(LOGMSG_ERROR, "cache save: %u\n", ATOMIC_LOAD32(rcache_savd));
+            logmsg(LOGMSG_ERROR, "cache invd: %u\n", ATOMIC_LOAD32(rcache_invalid));
+            logmsg(LOGMSG_ERROR, "cache coll: %u\n", ATOMIC_LOAD32(rcache_collide));
         }
 #endif
         else if (tokcmp(tok, ltok, "autoanalyze") == 0) {
