@@ -585,11 +585,11 @@ Runs the rest of the command against all thread pools, see [thread pools](#threa
 
 ### rcache
 
-Enable btree root page cache.
+Obsolete; has no effect. B-tree searches always use normal root descent.
 
 ### norcache
 
-Disable btree root page cache.
+Obsolete; has no effect.
 
 ### stat4dump
 
@@ -913,7 +913,7 @@ Display key compression information.
 
 ### stat rcache
 
-Display root page cache information.
+Obsolete; reports that the root page cache has been removed.
 
 ### Other stats
 

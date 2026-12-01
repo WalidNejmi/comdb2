@@ -919,6 +919,17 @@ static int genid_seed_update(void *context, void *value)
   Enable client side retrys for n seconds. Keep blkseq's around
   for 2 * this time.
 */
+static int rcache_update(void *context, void *value)
+{
+    comdb2_tunable *tunable = (comdb2_tunable *)context;
+    int val = *(int *)value;
+
+    if (val)
+        logmsg(LOGMSG_WARN, "'rcache' is obsolete and has no effect\n");
+    *(int *)tunable->var = val;
+    return 0;
+}
+
 static int retry_update(void *context, void *value)
 {
     comdb2_tunable *tunable = (comdb2_tunable *)context;
