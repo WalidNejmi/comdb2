@@ -62,7 +62,6 @@ static const char revid[] = "$Id: bt_search.c,v 11.47 2003/06/30 17:19:35 bostic
 
 #include <thread_util.h>
 #include <btree/bt_prefix.h>
-#include <btree/bt_cache.h>
 
 #include <btree/bt_pf.h>
 
@@ -336,11 +335,6 @@ __bam_search(dbc, root_pgno, key, flags, stop, recnop, exactp)
 	db_recno_t recno;
 	int adjust, cmp, deloffset, ret, stack;
 	int (*func) __P((DB *, const DBT *, const DBT *));
-	void *cached_pg = NULL;
-	void *bfpool_pg = NULL;
-	int save = 0;
-	uint16_t gen;
-	uint32_t slot;
 	unsigned int hh = 0;
 	genid_hash *hash = NULL;
 	__genid_pgno *hashtbl = NULL;
@@ -388,18 +382,6 @@ try_again:
 
 	dbp->pg_hash_stat.n_bt_search++;
 	gettimeofday(&before, NULL);
-
-	extern int gbl_rcache;
-
-	if (gbl_rcache && pg == 1 && bfpool_pg == NULL &&
-	    lock_mode == DB_LOCK_READ && LF_ISSET(S_FIND)) {
-		save = 1;
-		if (rcache_find(
-		    dbp, &cached_pg, &bfpool_pg, &gen, &slot) == 0) {
-			h = cached_pg;
-			goto got_pg;
-		}
-	}
 
 	/*
 	  If berkdb page hash is enabled and the search on a datafile
@@ -520,13 +502,6 @@ hash_backup:
 		}
 	}
 
-	if (save && TYPE(h) == P_IBTREE) {	// WORKS ONLY WHEN ROOT IS INTERNAL
-		uint16_t gen = LSN(h).file + LSN(h).offset;
-
-		GET_BH_GEN(h) = gen;
-		rcache_save(dbp, h, gen);
-	}
-
 	INTERNAL_PTR_CHECK(cp == dbc->internal);
 
 	/*
@@ -566,7 +541,7 @@ hash_backup:
 	}
 
 	/* Choose a comparison function. */
-got_pg:func = t->bt_compare;
+	func = t->bt_compare;
 
 	INTERNAL_PTR_CHECK(cp == dbc->internal);
 
@@ -728,26 +703,19 @@ next:		if (recnop != NULL)
 			lock_mode = stack &&
 			    LF_ISSET(S_WRITE) ? DB_LOCK_WRITE : DB_LOCK_READ;
 
-			if (cached_pg) {
-				/* Used rcache to get here. Don't lck couple. */
-				if ((ret = __db_lget(dbc, 0, pg, lock_mode, 0,
-					    &lock)) != 0)
-					goto err;
-			} else {
-				PAGEPUT(dbc, mpf, h, 0);
-				if ((ret = __db_lget(dbc,
-					    LCK_COUPLE_ALWAYS, pg, lock_mode, 0,
-					    &lock)) != 0) {
-					INTERNAL_PTR_CHECK(cp == dbc->internal);
-					/*
-					 * If we fail, discard the lock we held.  This
-					 * is OK because this only happens when we are
-					 * descending the tree holding read-locks.
-					 */
-					__LPUT(dbc, lock);
-					INTERNAL_PTR_CHECK(cp == dbc->internal);
-					goto err;
-				}
+			PAGEPUT(dbc, mpf, h, 0);
+			if ((ret = __db_lget(dbc,
+				    LCK_COUPLE_ALWAYS, pg, lock_mode, 0,
+				    &lock)) != 0) {
+				INTERNAL_PTR_CHECK(cp == dbc->internal);
+				/*
+				 * If we fail, discard the lock we held.  This
+				 * is OK because this only happens when we are
+				 * descending the tree holding read-locks.
+				 */
+				__LPUT(dbc, lock);
+				INTERNAL_PTR_CHECK(cp == dbc->internal);
+				goto err;
 			}
 			INTERNAL_PTR_CHECK(cp == dbc->internal);
 		}
@@ -755,38 +723,8 @@ next:		if (recnop != NULL)
 		printf("GETTING %s:%d\n", dbc->dbp->fname, pg);
 #endif
 		ret = PAGEGET(dbc, mpf, &pg, 0, &h);
-		if (ret != 0) {
-			if (cached_pg) {
-				/*
-				 * Used rcache and failed getting child
-				 * page. Let's retry w/o rcache.
-				 */
-				cached_pg = NULL;
-
-				rcache_invalidate(slot);
-				__LPUT(dbc, lock);
-				goto try_again;
-			}
+		if (ret != 0)
 			goto err;
-		}
-
-		if (cached_pg) {
-			/* Used rcache and got child page. Validate rcache. */
-			DB_LSN *l1 = &LSN(cached_pg);
-			DB_LSN *l2 = &LSN(bfpool_pg);
-			cached_pg = NULL;
-
-			if (gen == GET_BH_GEN(bfpool_pg)
-			    && memcmp(l1, l2, sizeof(DB_LSN)) == 0 && gen == GET_BH_GEN(bfpool_pg)	//re-check. warm&fuzzy
-			    ) {
-				;
-			} else {
-				PAGEPUT(dbc, mpf, h, 0);
-				__LPUT(dbc, lock);
-				rcache_invalidate(slot);
-				goto try_again;
-			}
-		}
 
 		/* we are cracking a btree; check here the format of the
 		 * new page instead of using a potential corrupted page
